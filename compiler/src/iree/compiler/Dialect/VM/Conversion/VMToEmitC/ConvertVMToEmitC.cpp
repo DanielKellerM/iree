@@ -2267,9 +2267,13 @@ private:
       return 8;
     }
     if (auto opaqueType = dyn_cast<emitc::OpaqueType>(type)) {
-      // iree_vm_ref_t contains pointers, so needs 8-byte alignment.
+      // iree_vm_ref_t = {void* ptr; uintptr_t type;}; its alignment is the
+      // target pointer alignment. On 32-bit targets (e.g. riscv32/ilp32d) that
+      // is 4, matching the natural C layout the runtime ABI structs (vm/shims.h)
+      // use. Hardcoding 8 over-aligns refs that follow a 4-aligned scalar in a
+      // variadic span, placing them 4 bytes past where the runtime reads them.
       if (opaqueType.getValue() == "iree_vm_ref_t") {
-        return 8;
+        return 4;
       }
     }
     return 4;
