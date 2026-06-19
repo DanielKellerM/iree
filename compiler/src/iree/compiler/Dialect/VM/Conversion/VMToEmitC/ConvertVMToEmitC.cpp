@@ -2176,9 +2176,12 @@ private:
       builder.setInsertionPointToStart(block);
 
       MaybeZeroValue argumentSize = buildSizeExpression(
-          flattenInputTypes(importOp, segmentSizes, builder), builder, loc);
-      MaybeZeroValue resultSize =
-          buildSizeExpression(importOp.getResultTypes(), builder, loc);
+          flattenInputTypes(importOp, segmentSizes, builder),
+          flattenedExtraAlignments(importOp, segmentSizes, builder),
+          importArgsStructAlignment(importOp), builder, loc);
+      MaybeZeroValue resultSize = buildSizeExpression(
+          importOp.getResultTypes(), /*extraAlign=*/ArrayRef<size_t>{},
+          /*minStructAlignment=*/4, builder, loc);
 
       const int importArgIndex = 1;
       const BlockArgument importArg = newFuncOp.getArgument(importArgIndex);
@@ -2193,8 +2196,9 @@ private:
       }
 
       if (failed(packArgumentBuffer(
-              flattenInputTypes(importOp, segmentSizes, builder), newFuncOp,
-              call.value(), builder, loc))) {
+              flattenInputTypes(importOp, segmentSizes, builder),
+              flattenedExtraAlignments(importOp, segmentSizes, builder),
+              newFuncOp, call.value(), builder, loc))) {
         return importOp.emitError() << "failed to pack argument struct";
       }
 
@@ -2209,8 +2213,9 @@ private:
       // taken by the callee (via assign_ref+memset) will be null and release
       // will be a no-op.
       if (failed(releaseArgumentBuffer(
-              flattenInputTypes(importOp, segmentSizes, builder), call.value(),
-              builder, loc))) {
+              flattenInputTypes(importOp, segmentSizes, builder),
+              flattenedExtraAlignments(importOp, segmentSizes, builder),
+              call.value(), builder, loc))) {
         return importOp.emitError() << "failed to release argument buffer";
       }
 
@@ -2267,11 +2272,15 @@ private:
       return 8;
     }
     if (auto opaqueType = dyn_cast<emitc::OpaqueType>(type)) {
-      // iree_vm_ref_t = {void* ptr; uintptr_t type;}; its alignment is the
-      // target pointer alignment. On 32-bit targets (e.g. riscv32/ilp32d) that
-      // is 4, matching the natural C layout the runtime ABI structs (vm/shims.h)
-      // use. Hardcoding 8 over-aligns refs that follow a 4-aligned scalar in a
-      // variadic span, placing them 4 bytes past where the runtime reads them.
+      // iree_vm_ref_t = {void* ptr; iree_vm_ref_type_t type;}; its alignment is
+      // the target pointer alignment. This pass bakes alignment in as integer
+      // constants and has no target-pointer-width signal, so it is hardcoded
+      // for the Quidditch target (riscv32 / ilp32d) = 4. NOT target-portable:
+      // upstream hardcodes 8 (assuming a 64-bit target); a 64-bit target needs
+      // 8 here, and the only fully portable form would emit alignof(...) as a C
+      // expression rather than a constant. On rv32, returning 8 over-aligns a
+      // ref that follows a 4-aligned scalar in a variadic span, placing it 4
+      // bytes past where the runtime reads it.
       if (opaqueType.getValue() == "iree_vm_ref_t") {
         return 4;
       }
@@ -2279,8 +2288,10 @@ private:
     return 4;
   }
 
-  MaybeZeroValue buildSizeExpression(ArrayRef<Type> types, OpBuilder &builder,
-                                     Location loc) const {
+  MaybeZeroValue buildSizeExpression(ArrayRef<Type> types,
+                                     ArrayRef<size_t> extraAlign,
+                                     size_t minStructAlignment,
+                                     OpBuilder &builder, Location loc) const {
     auto ctx = builder.getContext();
 
     Type hostSizeType = emitc::OpaqueType::get(ctx, "iree_host_size_t");
@@ -2292,12 +2303,21 @@ private:
                                   /*value=*/emitc::OpaqueAttr::get(ctx, "0"))
             .getResult();
     bool isZero = true;
-    size_t maxAlignment = 4;
-    for (Type type : types) {
-      Type valueType = typeConverter.convertTypeAsNonPointer(type);
+    // Seed with the struct alignment so the total size is padded to a multiple
+    // of it even when a variadic segment is empty (the element fields that
+    // would otherwise raise maxAlignment are absent at count 0). Matches the
+    // runtime sizeof(iree_vm_abi_<cconv>_t).
+    size_t maxAlignment = minStructAlignment;
+    for (size_t i = 0; i < types.size(); i++) {
+      Type valueType = typeConverter.convertTypeAsNonPointer(types[i]);
 
-      // Align before adding this element if it requires 8-byte alignment.
+      // Align before adding this field. extraAlign carries the variadic
+      // element's struct alignment at element-leading fields (see
+      // flattenedExtraAlignments).
       size_t alignment = getTypeAlignment(valueType);
+      if (i < extraAlign.size() && extraAlign[i] > alignment) {
+        alignment = extraAlign[i];
+      }
       if (alignment > maxAlignment) {
         maxAlignment = alignment;
       }
@@ -2418,6 +2438,7 @@ private:
   }
 
   LogicalResult packArgumentBuffer(ArrayRef<Type> inputTypes,
+                                   ArrayRef<size_t> extraAlign,
                                    mlir::emitc::FuncOp &funcOp,
                                    TypedValue<emitc::LValueType> call,
                                    OpBuilder &builder, Location loc) const {
@@ -2453,6 +2474,9 @@ private:
       // Align pointer before accessing types that require 8-byte alignment.
       Type valueType = typeConverter.convertTypeAsNonPointer(argType);
       size_t alignment = getTypeAlignment(valueType);
+      if (i < extraAlign.size() && extraAlign[i] > alignment) {
+        alignment = extraAlign[i];
+      }
       if (alignment > 4) {
         uint8Ptr = emitc_builders::alignPtr(builder, loc, uint8Ptr, alignment);
       }
@@ -2507,6 +2531,7 @@ private:
   // Refs that were taken by the callee (via assign_ref+memset) will be null
   // and release will be a no-op.
   LogicalResult releaseArgumentBuffer(ArrayRef<Type> inputTypes,
+                                      ArrayRef<size_t> extraAlign,
                                       TypedValue<emitc::LValueType> call,
                                       OpBuilder &builder, Location loc) const {
     // Find the last ref type index. We only need to iterate up to and including
@@ -2548,6 +2573,9 @@ private:
       // exactly to ensure we're releasing the correct locations).
       Type valueType = typeConverter.convertTypeAsNonPointer(inputType);
       size_t alignment = getTypeAlignment(valueType);
+      if (i < extraAlign.size() && extraAlign[i] > alignment) {
+        alignment = extraAlign[i];
+      }
       if (alignment > 4) {
         uint8Ptr = emitc_builders::alignPtr(builder, loc, uint8Ptr, alignment);
       }
@@ -2745,6 +2773,90 @@ private:
       }
     }
 
+    return result;
+  }
+
+  // Parallel to flattenInputTypes(): for each flattened input field, the
+  // additional minimum alignment to apply at that field's offset (0 when none).
+  // The first field of each variadic element is aligned to the element's struct
+  // alignment (the max alignment of its members), mirroring the runtime
+  // iree_vm_abi_*_t C structs where the variadic array `aN[]` is aligned to
+  // alignof(element). Only relevant on 32-bit targets, where alignof(ref)=4 is
+  // smaller than alignof(int64)=8: a ref-led element placed right after the i32
+  // segment count would otherwise start 4 bytes too early.
+  SmallVector<size_t>
+  flattenedExtraAlignments(IREE::VM::ImportOp importOp,
+                           DenseIntElementsAttr segmentSizes,
+                           OpBuilder &builder) const {
+    SmallVector<size_t> result;
+    auto fieldAlignment = [&](Type t) {
+      return getTypeAlignment(typeConverter.convertTypeAsNonPointer(t));
+    };
+    auto elementAlignment = [&](Type type) -> size_t {
+      size_t a = 4;
+      if (auto tupleType = dyn_cast<TupleType>(type)) {
+        for (Type inner : tupleType) {
+          size_t fa = fieldAlignment(inner);
+          if (fa > a)
+            a = fa;
+        }
+      } else {
+        size_t fa = fieldAlignment(type);
+        if (fa > a)
+          a = fa;
+      }
+      return a;
+    };
+    auto pushElement = [&](Type type, size_t leadAlignment) {
+      if (auto tupleType = dyn_cast<TupleType>(type)) {
+        bool first = true;
+        for ([[maybe_unused]] Type inner : tupleType) {
+          result.push_back(first ? leadAlignment : 0);
+          first = false;
+        }
+      } else {
+        result.push_back(leadAlignment);
+      }
+    };
+
+    for (size_t i = 0; i < importOp.getNumArguments(); i++) {
+      Type type = importOp.getFunctionType().getInput(i);
+      if (importOp.isFuncArgumentVariadic(i)) {
+        APInt segmentSize = *(segmentSizes.begin() + i);
+        int64_t size = segmentSize.getSExtValue();
+        result.push_back(0); // i32 segment count
+        size_t elemAlign = elementAlignment(type);
+        for (int j = 0; j < size; j++) {
+          pushElement(type, elemAlign);
+        }
+      } else {
+        pushElement(type, 0);
+      }
+    }
+
+    return result;
+  }
+
+  // The C struct alignment of the import's argument buffer
+  // (iree_vm_abi_<cconv>_t): the max alignment over all argument fields,
+  // including variadic element members. Independent of the segment count, so it
+  // pads the total size correctly even for zero-count variadic calls.
+  size_t importArgsStructAlignment(IREE::VM::ImportOp importOp) const {
+    size_t result = 4;
+    auto bump = [&](Type t) {
+      size_t a = getTypeAlignment(typeConverter.convertTypeAsNonPointer(t));
+      if (a > result)
+        result = a;
+    };
+    for (size_t i = 0; i < importOp.getNumArguments(); i++) {
+      Type type = importOp.getFunctionType().getInput(i);
+      if (auto tupleType = dyn_cast<TupleType>(type)) {
+        for (Type inner : tupleType)
+          bump(inner);
+      } else {
+        bump(type);
+      }
+    }
     return result;
   }
 
