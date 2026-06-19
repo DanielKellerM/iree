@@ -85,12 +85,14 @@ iree_cc_library(
     ${_IREE_ALLOCATOR_SYSTEM_COPTS}
   DEFINES
     ${_IREE_ALLOCATOR_SYSTEM_DEFINES}
+    "PRINTF_SUPPORT_WRITEBACK_SPECIFIER=0"
+  INCLUDES
+    "${IREE_ROOT_DIR}/third_party/printf/src"
   DEPS
     ::core_headers
     iree::base::internal
     iree::base::internal::time
     iree::base::tracing::provider
-    printf::printf
     ${IREE_LIBBACKTRACE_TARGET}
     ${_IREE_ALLOCATOR_SYSTEM_DEPS}
   PUBLIC

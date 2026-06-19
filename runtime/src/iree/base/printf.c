@@ -6,13 +6,22 @@
 
 #include "iree/base/printf.h"
 
-#include "printf/printf.h"
+// The Quidditch device links against the snitch_cluster runtime, which bundles
+// its own (mpaland) printf that exports the same public symbols (vsnprintf_,
+// printf_, fctprintf, ...). Linking eyalroz/printf as a separate library would
+// produce duplicate-symbol errors, yet the snitch printf lacks the va_list
+// callback entry point (vfctprintf) that IREE needs. Compile eyalroz/printf
+// directly into this TU with PRINTF_VISIBILITY=static so its symbols are
+// internal and cannot clash, exposing vsnprintf_/vfctprintf only to the wrappers
+// below. This is the upstream-documented mechanism for embedding the library.
+#define PRINTF_VISIBILITY static
 
-// eyalroz/printf requires consumers to provide a putchar_ implementation for
-// its printf_/vprintf_ functions (stdout output). IREE only uses snprintf_/
-// vsnprintf_/vfctprintf so this is never called — but the library compiles the
-// functions unconditionally, producing a linker reference we must satisfy.
-void putchar_(char c) { (void)c; }
+// eyalroz/printf calls putchar_ from printf_/vprintf_ (stdout output). IREE only
+// uses snprintf_/vsnprintf_/vfctprintf so it is never called, but the library
+// compiles unconditionally and needs the symbol.
+static void putchar_(char c) { (void)c; }
+
+#include "printf/printf.c"
 
 int iree_snprintf(char* buffer, size_t count, const char* format, ...) {
   va_list varargs;
